@@ -7,12 +7,15 @@
 """This module defines a controller for managing user turn lifecycle."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from enum import Enum
 
 from loguru import logger
 
 from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
     Frame,
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
@@ -31,6 +34,7 @@ from pipecat.turns.types import (
     UserTurnSpeculation,
 )
 from pipecat.turns.user_start import (
+    BaseAsyncUserTurnStartStrategy,
     BaseUserTurnStartStrategy,
     UserTurnStartedParams,
 )
@@ -39,6 +43,8 @@ from pipecat.turns.user_stop import (
     DeferredUserTurnStopStrategy,
     UserTurnStoppedParams,
 )
+from pipecat.turns.user_stop.base_user_turn_stop_strategy import PendingTurnSupport
+from pipecat.turns.user_turn_admission import UserTurnAdmission
 from pipecat.turns.user_turn_strategies import (
     StrategyMode,
     UserTurnStrategies,
@@ -169,6 +175,8 @@ class UserTurnController(BaseObject):
         self._user_turn_strategies_params = (
             user_turn_strategies_params or UserTurnStrategiesParams()
         )
+        self._admission: UserTurnAdmission | None = None
+        self._configure_admission()
         self._user_turn_stop_timeout = user_turn_stop_timeout
         self._setup: FrameProcessorSetup | None = None
 
@@ -194,6 +202,40 @@ class UserTurnController(BaseObject):
         self._register_event_handler("on_user_turn_stop_timeout", sync=True)
         self._register_event_handler("on_reset_aggregation", sync=True)
 
+    def _configure_admission(self):
+        strategies = self._user_turn_strategies.start or []
+        strategy = strategies[0] if strategies else None
+        if isinstance(strategy, BaseAsyncUserTurnStartStrategy) and (
+            len(self._user_turn_strategies.stop or []) != 1
+            or self._user_turn_stop_strategies[0].pending_turn_support
+            is not PendingTurnSupport.OBSERVATION
+        ):
+            raise ValueError("Asynchronous admission requires one speech-end detector")
+        self._admission = (
+            UserTurnAdmission(self, strategy)
+            if isinstance(strategy, BaseAsyncUserTurnStartStrategy)
+            else None
+        )
+
+    @property
+    def has_pending_turn(self) -> bool:
+        """Whether aggregation belongs to speech not yet admitted."""
+        return bool(self._admission and self._admission.candidate and not self._user_turn)
+
+    def invalidate_admission(self):
+        """Invalidate asynchronous results before cancellation waits for callbacks."""
+        if self._admission:
+            self._admission.invalidate()
+
+    @asynccontextmanager
+    async def transaction(self):
+        """Include aggregation in admission's serialized state transitions."""
+        if self._admission:
+            async with self._admission.transaction():
+                yield
+        else:
+            yield
+
     @property
     def user_turn_strategies(self) -> UserTurnStrategies:
         """The currently active user turn strategies."""
@@ -218,6 +260,10 @@ class UserTurnController(BaseObject):
 
         Paired with :meth:`stop`.
         """
+        if self._admission and self._admission.closed:
+            self._user_turn = False
+            self._user_speaking = False
+            self._configure_admission()
         if not self._user_turn_stop_timeout_task:
             self._user_turn_stop_timeout_task = self.create_task(
                 self._user_turn_stop_timeout_task_handler()
@@ -229,6 +275,8 @@ class UserTurnController(BaseObject):
         Called at session end. The strategies may be shared, so cleaning
         them up waits for :meth:`cleanup`.
         """
+        if self._admission:
+            await self._admission.cleanup()
         if self._user_turn_stop_timeout_task:
             await self.cancel_task(self._user_turn_stop_timeout_task)
             self._user_turn_stop_timeout_task = None
@@ -247,11 +295,14 @@ class UserTurnController(BaseObject):
         Args:
             strategies: The new user turn strategies the controller should use.
         """
+        if self._admission:
+            await self._admission.cleanup()
         await self._cleanup_strategies()
         self._user_turn_strategies = strategies
         self._user_turn_stop_strategies = self._stop_strategies_of(strategies)
         self._user_turn_start_decisions.clear()
         self._user_turn_stop_decisions.clear()
+        self._configure_admission()
         await self._setup_strategies()
 
     @property
@@ -286,7 +337,17 @@ class UserTurnController(BaseObject):
             frame: The frame to be processed.
 
         """
-        if isinstance(frame, (UserStartedSpeakingFrame, ProposedUserStartedSpeakingFrame)):
+        if isinstance(frame, (CancelFrame, EndFrame)):
+            self.invalidate_admission()
+        async with self.transaction():
+            if self._admission and self._admission.closed:
+                return
+            await self._process_frame(frame)
+
+    async def _process_frame(self, frame: Frame):
+        if self._admission:
+            await self._admission.observe(frame)
+        elif isinstance(frame, (UserStartedSpeakingFrame, ProposedUserStartedSpeakingFrame)):
             await self._handle_user_started_speaking(frame)
         elif isinstance(frame, (UserStoppedSpeakingFrame, ProposedUserStoppedSpeakingFrame)):
             await self._handle_user_stopped_speaking(frame)
@@ -316,6 +377,9 @@ class UserTurnController(BaseObject):
                 if strategy is not stop_strategies[-1]:
                     self._warn_process_frame_result()
                 break
+
+        if self._admission:
+            await self._admission.advance()
 
         # Handled once the stop strategies have seen it, so an inference started
         # here is the one they then wait for.
@@ -497,7 +561,7 @@ class UserTurnController(BaseObject):
         self, strategy: BaseUserTurnStartStrategy | None, params: UserTurnStartedParams
     ):
         # Prevent two consecutive user turn starts.
-        if self._user_turn:
+        if self._user_turn or (self._admission and self._admission.closed):
             return
 
         self._user_turn = True
@@ -511,8 +575,11 @@ class UserTurnController(BaseObject):
         # inside its own handle_user_turn_started.
         for s in self._user_turn_strategies.start or []:
             await s.handle_user_turn_started()
-        for s in self._user_turn_stop_strategies:
-            await s.handle_user_turn_started()
+        if not self._admission:
+            for s in self._user_turn_stop_strategies:
+                await s.handle_user_turn_started()
+        if self._admission and self._admission.closed:
+            return
 
         await self._call_event_handler("on_user_turn_started", strategy, params)
 
@@ -552,6 +619,14 @@ class UserTurnController(BaseObject):
     async def _on_user_turn_stopped(
         self, strategy: BaseUserTurnStopStrategy, params: UserTurnStoppedParams
     ):
+        if self._admission:
+            await self._admission.stopped(strategy, params)
+        else:
+            await self._process_user_turn_stopped(strategy, params)
+
+    async def _process_user_turn_stopped(
+        self, strategy: BaseUserTurnStopStrategy, params: UserTurnStoppedParams
+    ):
         if self._stop_mode == StrategyMode.ALL:
             await self._add_user_turn_stop_decision(strategy, params)
         else:
@@ -580,7 +655,7 @@ class UserTurnController(BaseObject):
     ):
         # Inference-triggered fires only while a turn is active. The turn
         # remains active afterward — only `on_user_turn_stopped` flips state.
-        if not self._user_turn:
+        if not self._user_turn or (self._admission and self._admission.closed):
             return
 
         self._user_turn_inference = (
@@ -596,7 +671,7 @@ class UserTurnController(BaseObject):
     async def _first_user_turn_stop(
         self, strategy: BaseUserTurnStopStrategy, params: UserTurnStoppedParams
     ):
-        if not self._user_turn:
+        if not self._user_turn or (self._admission and self._admission.closed):
             return
 
         # The first decision runs the turn's inference and ends the turn. A
@@ -615,7 +690,7 @@ class UserTurnController(BaseObject):
         # A decision counts while the user speaks, as when a service still
         # hears them while an eager answer runs. Only the turn end waits for
         # them to stop, and new speech clears the decisions.
-        if not self._user_turn:
+        if not self._user_turn or (self._admission and self._admission.closed):
             return
 
         self._user_turn_stop_decisions[strategy] = params
@@ -677,7 +752,7 @@ class UserTurnController(BaseObject):
         self, strategy: BaseUserTurnStopStrategy | None, params: UserTurnStoppedParams
     ):
         # Prevent two consecutive user turn stops.
-        if not self._user_turn:
+        if not self._user_turn or (self._admission and self._admission.closed):
             return
 
         # Never end the turn while the user is audibly speaking. The decisions
@@ -700,6 +775,10 @@ class UserTurnController(BaseObject):
         for s in self._user_turn_stop_strategies:
             await s.handle_user_turn_stopped()
 
+        if self._admission:
+            if self._admission.closed:
+                return
+            self._admission.finished()
         await self._call_event_handler("on_user_turn_stopped", strategy, params)
 
     async def _user_turn_stop_timeout_task_handler(self):
@@ -711,13 +790,14 @@ class UserTurnController(BaseObject):
                 )
                 self._user_turn_stop_timeout_event.clear()
             except TimeoutError:
-                # A stop strategy with a decision of its own scheduled ends the
-                # turn when it fires, so the timeout waits for it.
-                decision_scheduled = any(
-                    s.decision_scheduled for s in self._user_turn_stop_strategies
-                )
-                if self._user_turn and not self._user_speaking and not decision_scheduled:
-                    await self._call_event_handler("on_user_turn_stop_timeout")
-                    # The turn ends with what the decisions made so far said about
-                    # it, so a confirmed speculation isn't answered a second time.
-                    await self._trigger_user_turn_stop(None, self._user_turn_stop_params())
+                async with self.transaction():
+                    # A stop strategy with a decision of its own scheduled ends the
+                    # turn when it fires, so the timeout waits for it.
+                    decision_scheduled = any(
+                        s.decision_scheduled for s in self._user_turn_stop_strategies
+                    )
+                    if self._user_turn and not self._user_speaking and not decision_scheduled:
+                        await self._call_event_handler("on_user_turn_stop_timeout")
+                        # The turn ends with what the decisions made so far said about
+                        # it, so a confirmed speculation isn't answered a second time.
+                        await self._trigger_user_turn_stop(None, self._user_turn_stop_params())
