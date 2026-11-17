@@ -33,6 +33,8 @@ scenario ``event:``             RTVI server message(s)
                                 (audio modality only)
 ``response``                    the harness's own transcription of the bot's audio
                                 (audio modality only); ``llm_response`` in text modality
+``function_call_started``       ``llm-function-call-started``; a call announced
+                                before its execution, with its name if reported
 ``function_call``               ``llm-function-call-in-progress``, which the bot
                                 also sends for a call made outside its pipeline
                                 and reported into it, such as a backend's
@@ -688,6 +690,8 @@ class EvalEventStream:
             return {"type": "server_message", "data": data, "text": text}
         elif msg_type == "flow-node-entered":
             return {"type": "flow_node", "data": dict(data), "text": data.get("node", "")}
+        elif msg_type == "llm-function-call-started":
+            return {"type": "function_call_started", "name": data.get("function_name") or None}
         elif msg_type == EVAL_BOT_IMAGE_TYPE:
             return {
                 "type": "image",

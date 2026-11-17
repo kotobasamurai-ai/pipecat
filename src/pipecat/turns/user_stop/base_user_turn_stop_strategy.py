@@ -8,6 +8,7 @@
 
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import Enum
 
 from loguru import logger
 
@@ -20,6 +21,17 @@ from pipecat.utils.deprecation import deprecated, warn_deprecated
 # The stop strategy whose override of the deprecated trigger_user_turn_stopped()
 # is running.
 _running_override: ContextVar[object | None] = ContextVar("_running_stop_override", default=None)
+
+
+class PendingTurnSupport(Enum):
+    """How a stop strategy participates in asynchronous turn admission.
+
+    OBSERVATION strategies detect speech endings from the first observation and
+    retain their state through admission. NONE requires synchronous turn starts.
+    """
+
+    NONE = "none"
+    OBSERVATION = "observation"
 
 
 @dataclass
@@ -129,6 +141,11 @@ class BaseUserTurnStopStrategy(BaseObject):
                 "`handle_user_turn_stopped` instead.",
                 stacklevel=3,
             )
+
+    @property
+    def pending_turn_support(self) -> PendingTurnSupport:
+        """Return this strategy's role in asynchronous turn admission."""
+        return PendingTurnSupport.NONE
 
     @property
     def resolves_proposed_turn_stop_frames(self) -> bool:

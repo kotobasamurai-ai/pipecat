@@ -930,6 +930,16 @@ class LLMUserAggregator(LLMContextAggregator):
             frame: The frame to process.
             direction: The direction of frame flow in the pipeline.
         """
+        ending = isinstance(frame, (CancelFrame, EndFrame))
+        discard = ending and self._user_turn_controller.has_pending_turn
+        if ending:
+            self._user_turn_controller.invalidate_admission()
+        async with self._user_turn_controller.transaction():
+            if discard:
+                await self.reset()
+            await self._process_user_frame(frame, direction)
+
+    async def _process_user_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
 
         if await self._maybe_mute_frame(frame):
