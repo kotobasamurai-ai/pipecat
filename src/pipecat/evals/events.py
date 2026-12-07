@@ -33,15 +33,18 @@ scenario ``event:``             RTVI server message(s)
 ``response``                    the harness's own transcription of the bot's audio
                                 (audio modality only); ``llm_response`` in text modality
 ``function_call_started``       ``llm-function-call-started``; a call announced
-                                before its execution, with its name if reported
-``function_call``               ``llm-function-call-in-progress``; a call made
-                                outside the bot's pipeline and reported into it
-                                (``ExternalFunctionCall*Frame``), such as a
+                                before its execution, with its name if reported;
+                                not a call of its own
+``function_call``               ``llm-function-call-in-progress``; a call made,
+                                once per call, with its ``tool_call_id``; a call
+                                made outside the bot's pipeline and reported into
+                                it (``ExternalFunctionCall*Frame``), such as a
                                 backend's, counts the same
-``function_call_stopped``       ``llm-function-call-stopped``; its ``args`` carry
-                                ``tool_call_id`` and ``cancelled``, so a scenario
-                                can tell work that was stopped from work that
-                                finished on its own
+``function_call_stopped``       ``llm-function-call-stopped``; the end of the
+                                ``function_call`` with the same ``tool_call_id``;
+                                its ``args`` carry ``tool_call_id`` and
+                                ``cancelled``, so a scenario can tell work that
+                                was stopped from work that finished on its own
 ``image``                       ``eval-bot-image``: an image the bot output, with
                                 its ``width``, ``height``, and ``format``; sent
                                 only on request
@@ -522,6 +525,7 @@ class EvalEventStream:
             return {
                 "type": "function_call",
                 "name": frame.function_name or None,
+                "tool_call_id": frame.tool_call_id,
                 "args": dict(frame.arguments or {}),
             }
         elif isinstance(frame, ExternalFunctionCallResultFrame) and not frame.is_final:
@@ -541,6 +545,7 @@ class EvalEventStream:
             return {
                 "type": "function_call_stopped",
                 "name": frame.function_name or None,
+                "tool_call_id": frame.tool_call_id,
                 "args": {
                     "tool_call_id": frame.tool_call_id,
                     "cancelled": isinstance(
