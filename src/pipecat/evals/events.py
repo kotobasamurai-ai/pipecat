@@ -34,14 +34,17 @@ scenario ``event:``             RTVI server message(s)
 ``response``                    the harness's own transcription of the bot's audio
                                 (audio modality only); ``llm_response`` in text modality
 ``function_call_started``       ``llm-function-call-started``; a call announced
-                                before its execution, with its name if reported
-``function_call``               ``llm-function-call-in-progress``, which the bot
-                                also sends for a call made outside its pipeline
-                                and reported into it, such as a backend's
-``function_call_stopped``       ``llm-function-call-stopped``; its ``args`` carry
-                                ``tool_call_id`` and ``cancelled``, so a scenario
-                                can tell work that was stopped from work that
-                                finished on its own
+                                before its execution, with its name if reported;
+                                not a call of its own
+``function_call``               ``llm-function-call-in-progress``, once per call,
+                                which the bot also sends for a call made outside
+                                its pipeline and reported into it, such as a
+                                backend's
+``function_call_stopped``       ``llm-function-call-stopped``, the end of the
+                                ``function_call`` with the same ``tool_call_id``;
+                                its ``args`` carry ``tool_call_id`` and
+                                ``cancelled``, so a scenario can tell work that
+                                was stopped from work that finished on its own
 ``image``                       ``eval-bot-image``: an image the bot output, with
                                 its ``width``, ``height``, and ``format``; sent
                                 only on request
@@ -90,10 +93,12 @@ rest depends on the type:
                                 :meth:`EvalEventStream.bot_turn_stopped`)
 ``user_transcription``          ``transcript``
 ``function_call``               ``name``, the function's name as the bot
-                                reports it, or ``None``; ``args``, its
-                                arguments as reported, or ``{}``
-``function_call_stopped``       ``name``, as above; ``args``, holding
-                                ``tool_call_id`` and ``cancelled``
+                                reports it, or ``None``; ``tool_call_id``, the
+                                call's id as reported, or ``None``; ``args``,
+                                its arguments as reported, or ``{}``
+``function_call_stopped``       ``name`` and ``tool_call_id``, as above;
+                                ``args``, holding ``tool_call_id`` and
+                                ``cancelled``
 ``llm_marker``                  ``text``, the marker's text, which may be empty;
                                 ``kind``, as the bot reports it, or ``None``;
                                 ``raw``, the response's raw text; and
@@ -652,6 +657,7 @@ class EvalEventStream:
             return {
                 "type": "function_call",
                 "name": data.get("function_name") or None,
+                "tool_call_id": data.get("tool_call_id") or None,
                 "args": dict(data.get("arguments") or {}),
             }
         elif msg_type == "llm-function-call-stopped":
@@ -661,6 +667,7 @@ class EvalEventStream:
             return {
                 "type": "function_call_stopped",
                 "name": data.get("function_name") or None,
+                "tool_call_id": data.get("tool_call_id") or None,
                 "args": {
                     "tool_call_id": data.get("tool_call_id", ""),
                     "cancelled": bool(data.get("cancelled")),

@@ -456,7 +456,31 @@ class TestRTVIMessagesToEvents(unittest.TestCase):
             )
         )
         self.assertEqual(
-            event, {"type": "function_call", "name": "get_weather", "args": {"city": "Paris"}}
+            event,
+            {
+                "type": "function_call",
+                "name": "get_weather",
+                "tool_call_id": "c",
+                "args": {"city": "Paris"},
+            },
+        )
+
+    def test_function_call_stopped_names_its_call(self):
+        event = self._bare(
+            _stream().rtvi_message_to_event(
+                _bot_message(
+                    "llm-function-call-stopped", {"function_name": "get_weather", "tool_call_id": "c"}
+                )
+            )
+        )
+        self.assertEqual(
+            event,
+            {
+                "type": "function_call_stopped",
+                "name": "get_weather",
+                "tool_call_id": "c",
+                "args": {"tool_call_id": "c", "cancelled": False},
+            },
         )
 
     def test_tts_text_only_in_audio_mode(self):
